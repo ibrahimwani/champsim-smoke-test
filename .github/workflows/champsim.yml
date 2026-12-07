@@ -1,13 +1,14 @@
-name: ChampSim baseline
+name: ChampSim full-length baseline
 on:
   push:
+    branches: [p19-full-baseline]
     paths: ['.github/workflows/champsim.yml']
   workflow_dispatch:
     inputs:
       mode:
         type: choice
         options: [smoke, full]
-        default: smoke
+        default: full
       champsim_commit:
         description: Optional upstream ChampSim commit SHA
         type: string
@@ -18,8 +19,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
-      MODE: ${{ inputs.mode || 'smoke' }}
-      CHAMPSIM_COMMIT: ${{ inputs.champsim_commit }}
+      MODE: ${{ inputs.mode || 'full' }}
+      CHAMPSIM_COMMIT: ${{ inputs.champsim_commit || '6513c5c45212ca677a9f046a51f278a70b0360f0' }}
     steps:
       - name: Build official DPC-4 baseline
         shell: bash

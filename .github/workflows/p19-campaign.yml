@@ -1,0 +1,161 @@
+name: P19 ChampSim campaign
+on:
+  push:
+    branches: [p19-campaign]
+    paths: ['.github/workflows/p19-campaign.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: p19-campaign
+  cancel-in-progress: false
+
+env:
+  CHAMPSIM_SHA: 6513c5c45212ca677a9f046a51f278a70b0360f0
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    outputs:
+      pilot: ${{ steps.manifest.outputs.pilot }}
+      batch: ${{ steps.manifest.outputs.batch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require a successful full-length baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run watch 47850599088 --repo "$GITHUB_REPOSITORY" --exit-status --interval 30
+      - name: Freeze the 40-trace manifest
+        id: manifest
+        run: |
+          curl --fail --location --retry 4 --max-time 120 -o catalog.tsv https://traces.rbera.com/dpc4/manifest.txt
+          python scripts/campaign.py plan catalog.tsv traces.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frozen-manifest
+          path: |
+            catalog.tsv
+            traces.json
+          retention-days: 30
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      matrix:
+        config: [berti_pythia, berti_l1d, next_line, no_prefetch]
+    env:
+      CONFIG: ${{ matrix.config }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned DPC-4 configuration
+        run: |
+          git clone https://github.com/CMU-SAFARI/ChampSim.git upstream
+          git -C upstream checkout --detach "$CHAMPSIM_SHA"
+          python scripts/campaign.py configure "$CONFIG" upstream/dpc4/1C.fullBW.baseline.json upstream/p19.json
+          cd upstream
+          git submodule update --init --recursive
+          vcpkg/bootstrap-vcpkg.sh
+          vcpkg/vcpkg install
+          ./config.sh p19.json
+          make -j2
+          test -x "bin/$CONFIG"
+          tar -czf "../$CONFIG.tar.gz" -C bin "$CONFIG" -C .. p19.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.config }}
+          path: '*.tar.gz'
+          if-no-files-found: error
+          retention-days: 7
+
+  pilot:
+    needs: [plan, build]
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.pilot) }}
+    uses: ./.github/workflows/p19-trace.yml
+    with:
+      trace: ${{ toJSON(matrix) }}
+      trace_id: ${{ matrix.id }}
+
+  pilot-check:
+    needs: pilot
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-manifest
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: trace-*
+          path: evidence
+      - run: python scripts/campaign.py combine traces.json evidence pilot.csv pilot
+
+  campaign:
+    needs: [plan, pilot-check]
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.plan.outputs.batch) }}
+    uses: ./.github/workflows/p19-trace.yml
+    with:
+      trace: ${{ toJSON(matrix) }}
+      trace_id: ${{ matrix.id }}
+
+  analysis:
+    needs: campaign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-manifest
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: trace-*
+          path: evidence
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate results and run analysis
+        run: |
+          python -m pip install -r requirements.txt
+          python scripts/campaign.py combine traces.json evidence data/results.csv all
+          python scripts/validate_data.py --input data/results.csv --expected-traces 40
+          python scripts/calculate_speedup.py --input data/results.csv
+          python scripts/bootstrap_ci.py --input tables/per_trace_speedup.csv --resamples 2000
+          python scripts/rank_stability.py --input tables/per_trace_speedup.csv --selection-policy random --output-dir tables/random --figures-dir figures/random
+          python scripts/rank_stability.py --input tables/per_trace_speedup.csv --selection-policy mpki --output-dir tables/mpki --figures-dir figures/mpki
+          python scripts/pairwise_inversion.py --input tables/per_trace_speedup.csv
+          {
+            echo '### P19 results'
+            echo 'Validated 160 simulations across 40 traces and four configurations.'
+            python - <<'PY'
+          import csv
+          from pathlib import Path
+          for mode in ('random', 'mpki'):
+              with Path(f'tables/{mode}/ranking_stability.csv').open() as file:
+                  minimum = next((row['subset_size'] for row in csv.DictReader(file)
+                                  if row['meets_95pct_criterion'] == 'True'), 'not established')
+              print(f'- {mode} minimum trace count: {minimum}')
+          PY
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p19-results
+          path: |
+            traces.json
+            data/results.csv
+            tables/
+            figures/
+          retention-days: 30

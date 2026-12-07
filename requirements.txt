@@ -1,0 +1,7 @@
+# TraceTrust Dependencies
+# HP Victus (Python 3.12.10, Windows 11)
+numpy>=2.0.0
+scipy>=1.15.0
+pandas>=2.2.0
+matplotlib>=3.10.0
+pytest>=8.0.0

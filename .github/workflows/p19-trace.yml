@@ -1,0 +1,38 @@
+name: P19 single trace
+on:
+  workflow_call:
+    inputs:
+      trace:
+        type: string
+        required: true
+      trace_id:
+        type: string
+        required: true
+
+jobs:
+  run:
+    name: Simulate ${{ inputs.trace_id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: archives
+          merge-multiple: true
+      - name: Run all configurations on one downloaded trace
+        env:
+          TRACE: ${{ inputs.trace }}
+        run: |
+          mkdir binaries
+          for archive in archives/*.tar.gz; do
+            tar -xzf "$archive" -C binaries --exclude=p19.json
+          done
+          python scripts/campaign.py run "$TRACE" binaries evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trace-${{ inputs.trace_id }}
+          path: evidence/
+          retention-days: 30

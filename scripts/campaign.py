@@ -76,7 +76,10 @@ def counters(log, minimum=INSTRUCTIONS):
     return instructions / cycles, 1000 * int(llc[0]) / instructions, instructions
 
 
-def run_trace(trace, binary_dir, evidence_dir):
+def run_trace(trace, binary_dir, evidence_dir, config=None):
+    configs = CONFIGS if config is None else (config,)
+    if config is not None and config not in CONFIGS:
+        raise ValueError(f"Unknown configuration: {config}")
     evidence = Path(evidence_dir)
     evidence.mkdir()
     (evidence / "trace.json").write_text(json.dumps(trace, indent=2) + "\n", encoding="utf-8")
@@ -91,7 +94,7 @@ def run_trace(trace, binary_dir, evidence_dir):
     if filename.stat().st_size != trace["size"]:
         raise ValueError(f"Downloaded trace does not match the frozen size: {path}")
     errors = []
-    for config in CONFIGS:
+    for config in configs:
         output = evidence / config
         output.mkdir()
         log_path = output / "champsim.log"
@@ -118,10 +121,7 @@ def run_trace(trace, binary_dir, evidence_dir):
         raise SystemExit(f"Failed configurations for {path}: {', '.join(errors)}")
 
 
-def combine(manifest_path, evidence_dir, output_path, stage):
-    traces = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    expected = {(row["path"], row["suite"], config) for row in traces
-                if stage == "all" or row["pilot"] for config in CONFIGS}
+def read_results(evidence_dir):
     records = {}
     for result in Path(evidence_dir).rglob("result.csv"):
         with result.open(encoding="utf-8", newline="") as source:
@@ -136,6 +136,32 @@ def combine(manifest_path, evidence_dir, output_path, stage):
                 or not math.isfinite(mpki) or mpki < 0 or int(row["instructions"]) < INSTRUCTIONS):
             raise ValueError(f"Duplicate or invalid result: {key}")
         records[key] = row
+    return records
+
+
+def missing_matrix(manifest_path, evidence_dir):
+    traces = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    expected = {(trace["path"], trace["suite"], config) for trace in traces for config in CONFIGS}
+    if len(traces) != 40 or len(expected) != 160 or len({trace["id"] for trace in traces}) != 40:
+        raise ValueError("Expected the frozen manifest of 40 distinct traces")
+    records = read_results(evidence_dir)
+    if records.keys() - expected:
+        raise ValueError(f"Unexpected previous results: {sorted(records.keys() - expected)[:5]}")
+    missing = [{"trace": trace, "config": config} for trace in traces for config in CONFIGS
+               if (trace["path"], trace["suite"], config) not in records]
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print(f"matrix={json.dumps({'include': missing}, separators=(',', ':'))}", file=output)
+        print(f"count={len(missing)}", file=output)
+    print(f"Found {len(records)} completed simulations and {len(missing)} missing simulations.")
+    for job in missing:
+        print(f"Missing {job['trace']['id']} / {job['config']}")
+
+
+def combine(manifest_path, evidence_dir, output_path, stage):
+    traces = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    expected = {(row["path"], row["suite"], config) for row in traces
+                if stage == "all" or row["pilot"] for config in CONFIGS}
+    records = read_results(evidence_dir)
     missing, unexpected = expected - records.keys(), records.keys() - expected
     if missing or unexpected:
         raise ValueError(f"{len(missing)} missing and {len(unexpected)} unexpected rows; first missing: {sorted(missing)[:5]}")
@@ -156,6 +182,8 @@ if __name__ == "__main__":
         configure(*args)
     elif action == "run":
         run_trace(json.loads(args[0]), *args[1:])
+    elif action == "missing":
+        missing_matrix(*args)
     elif action == "combine":
         combine(*args)
     else:

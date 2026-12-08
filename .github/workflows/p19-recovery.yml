@@ -1,0 +1,94 @@
+name: Recover the P19 dataset
+on:
+  push:
+    branches: [p19-recovery]
+    paths: ['.github/workflows/p19-recovery.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  SOURCE_RUN: '47854038584'
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.audit.outputs.matrix }}
+      missing: ${{ steps.audit.outputs.missing }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the original evidence
+        run: |
+          gh run download "$SOURCE_RUN" --name frozen-manifest --dir manifest
+          gh run download "$SOURCE_RUN" --pattern 'trace-*' --dir evidence
+      - name: Verify saved measurements and find missing pairs
+        id: audit
+        run: python scripts/recover_campaign.py collect manifest/traces.json evidence repairs verified-partial.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p19-verified-inventory
+          path: verified-partial.csv
+          if-no-files-found: error
+          retention-days: 30
+
+  repair:
+    needs: inventory
+    if: needs.inventory.outputs.missing != '0'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.inventory.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 359
+    env:
+      TRACE_JSON: ${{ toJSON(matrix.trace) }}
+      CONFIG: ${{ matrix.config }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Recover the original pinned ChampSim binary
+        run: |
+          gh run download "$SOURCE_RUN" --name "binary-$CONFIG" --dir archives
+          mkdir binaries
+          tar -xzf "archives/$CONFIG.tar.gz" -C binaries "$CONFIG"
+          test -x "binaries/$CONFIG"
+      - name: Run one missing trace and configuration
+        run: timeout --kill-after=20s 350m python scripts/recover_campaign.py run "$TRACE_JSON" "$CONFIG" binaries evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: repair-${{ matrix.trace.id }}-${{ matrix.config }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+  dataset:
+    needs: [inventory, repair]
+    if: always() && needs.inventory.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the original and recovered evidence
+        env:
+          REPAIR_STATUS: ${{ needs.repair.result }}
+        run: |
+          gh run download "$SOURCE_RUN" --name frozen-manifest --dir manifest
+          gh run download "$SOURCE_RUN" --pattern 'trace-*' --dir evidence
+          if [ "$REPAIR_STATUS" != skipped ]; then
+            gh run download "$GITHUB_RUN_ID" --pattern 'repair-*' --dir repairs
+          fi
+      - name: Verify and write the complete dataset
+        run: python scripts/recover_campaign.py collect manifest/traces.json evidence repairs data/results.csv --complete
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p19-verified-120-results
+          path: |
+            data/results.csv
+            manifest/traces.json
+          if-no-files-found: error
+          retention-days: 30

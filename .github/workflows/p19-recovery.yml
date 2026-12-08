@@ -1,0 +1,136 @@
+name: P19 ChampSim recovery
+on:
+  push:
+    branches: [p19-campaign]
+    paths: ['.github/workflows/p19-recovery.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: p19-recovery
+  cancel-in-progress: false
+
+env:
+  SOURCE_RUN: '47854038584'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.missing.outputs.matrix }}
+      count: ${{ steps.missing.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-manifest
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: trace-*
+          path: evidence
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+      - id: missing
+        run: python scripts/campaign.py missing traces.json evidence
+
+  recover:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    name: Recover ${{ matrix.trace.id }} / ${{ matrix.config }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-${{ matrix.config }}
+          path: archives
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Run one missing configuration
+        env:
+          TRACE: ${{ toJSON(matrix.trace) }}
+          CONFIG: ${{ matrix.config }}
+        run: |
+          mkdir binaries
+          tar -xzf "archives/$CONFIG.tar.gz" -C binaries --exclude=p19.json
+          python scripts/campaign.py run "$TRACE" binaries evidence "$CONFIG"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recovered-${{ matrix.trace.id }}-${{ matrix.config }}
+          path: evidence/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+  analysis:
+    needs: [plan, recover]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.recover.result == 'success' || needs.recover.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frozen-manifest
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: trace-*
+          path: evidence
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        if: needs.recover.result == 'success'
+        with:
+          pattern: recovered-*
+          path: evidence
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate and merge all 160 simulations
+        run: |
+          python scripts/campaign.py combine traces.json evidence data/results.csv all
+          python -m pip install -r requirements.txt
+          python scripts/validate_data.py --input data/results.csv --expected-traces 40
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p19-results-csv
+          path: |
+            data/results.csv
+            traces.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - name: Run campaign analysis
+        run: |
+          python scripts/calculate_speedup.py --input data/results.csv
+          python scripts/bootstrap_ci.py --input tables/per_trace_speedup.csv --resamples 2000
+          python scripts/rank_stability.py --input tables/per_trace_speedup.csv --selection-policy random --output-dir tables/random --figures-dir figures/random
+          python scripts/rank_stability.py --input tables/per_trace_speedup.csv --selection-policy mpki --output-dir tables/mpki --figures-dir figures/mpki
+          python scripts/pairwise_inversion.py --input tables/per_trace_speedup.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p19-results
+          path: |
+            traces.json
+            data/results.csv
+            tables/
+            figures/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30

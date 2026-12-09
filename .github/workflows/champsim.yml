@@ -1,4 +1,4 @@
-name: ChampSim baseline
+name: ChampSim Berti + Pythia
 on:
   push:
     paths: ['.github/workflows/champsim.yml']
@@ -14,14 +14,14 @@ on:
 permissions:
   contents: read
 jobs:
-  baseline:
+  simulate:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
       MODE: ${{ inputs.mode || 'smoke' }}
       CHAMPSIM_COMMIT: ${{ inputs.champsim_commit }}
     steps:
-      - name: Build official DPC-4 baseline
+      - name: Build and verify Berti + Pythia
         shell: bash
         run: |
           mkdir evidence
@@ -36,7 +36,26 @@ jobs:
           git submodule update --init --recursive
           vcpkg/bootstrap-vcpkg.sh
           vcpkg/vcpkg install
-          ./config.sh dpc4/1C.fullBW.baseline.json
+          config=dpc4/1C.fullBW.baseline.json
+          python3 - "$config" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          config = json.loads(path.read_text())
+          prefetchers = (config['L1D']['prefetcher'], config['L2C']['prefetcher'])
+          if prefetchers != ('berti', 'pythia'):
+              raise SystemExit(f'Expected Berti on L1D and Pythia on L2C, found {prefetchers}')
+          label = '_'.join(prefetchers)
+          print(f'L1D: {prefetchers[0]}, L2C: {prefetchers[1]}')
+          Path('../evidence/build-config.json').write_text(path.read_text())
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print(f'CHAMPSIM_CONFIG_LABEL={label}', file=env)
+              print(f'CHAMPSIM_BINARY=ChampSim/bin/{config["executable_name"]}', file=env)
+          PY
+          ./config.sh "$config"
           make -j2
       - name: Download one public DPC-4 trace
         shell: bash
@@ -55,7 +74,7 @@ jobs:
             warmup=0
           fi
           echo "$instructions" > evidence/requested-instructions.txt
-          /usr/bin/time -v -o evidence/resources.txt ChampSim/bin/1C.fullBW.baseline --hide-heartbeat --warmup-instructions "$warmup" --simulation-instructions "$instructions" 603.bwaves_s-5359B.champsimtrace.xz > evidence/champsim.log 2>&1
+          /usr/bin/time -v -o evidence/resources.txt "$CHAMPSIM_BINARY" --hide-heartbeat --warmup-instructions "$warmup" --simulation-instructions "$instructions" 603.bwaves_s-5359B.champsimtrace.xz > evidence/champsim.log 2>&1
           tail -100 evidence/champsim.log
           df -B1 . | tee evidence/disk-after.txt
       - name: Validate metrics and write CSV
@@ -64,6 +83,7 @@ jobs:
           python3 - <<'PY'
           import csv
           import math
+          import os
           import re
           from pathlib import Path
 
@@ -81,7 +101,7 @@ jobs:
           with (directory / 'result.csv').open('w', newline='') as file:
               writer = csv.writer(file)
               writer.writerow(['trace_id', 'suite', 'config', 'ipc', 'llc_mpki', 'instructions'])
-              writer.writerow(['603.bwaves_s-5359B', 'spec17', 'berti_pythia', instructions / cycles, 1000 * int(llc[0]) / instructions, int(instructions)])
+              writer.writerow(['603.bwaves_s-5359B', 'spec17', os.environ['CHAMPSIM_CONFIG_LABEL'], instructions / cycles, 1000 * int(llc[0]) / instructions, int(instructions)])
           print((directory / 'result.csv').read_text())
           PY
           {
